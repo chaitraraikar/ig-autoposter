@@ -6,6 +6,8 @@ from composio import Composio
 COMPOSIO_API_KEY = os.environ["COMPOSIO_API_KEY"]
 SOURCE_FOLDER_ID = os.getenv("DRIVE_FOLDER_ID", "0AEu19S3lGTQPUk9PVA")
 IG_USER_ID = os.getenv("IG_USER_ID", "29455266274094650")
+DRIVE_USER_ID = os.getenv("DRIVE_USER_ID", "default")
+IG_USER_ID_COMPOSIO = os.getenv("IG_USER_ID_COMPOSIO", "default")
 PUBLISHED_FOLDER_NAME = "Published"
 
 # Initialize the current Composio client
@@ -13,10 +15,12 @@ composio = Composio(api_key=COMPOSIO_API_KEY)
 
 
 def run_tool(slug: str, arguments: dict) -> dict:
-    """Helper to execute a Composio tool using the current SDK."""
+    """Routes Google Drive and Instagram calls to their respective Composio User IDs."""
+    user_id = DRIVE_USER_ID if slug.startswith("GOOGLEDRIVE_") else IG_USER_ID_COMPOSIO
     res = composio.tools.execute(
         slug=slug,
         arguments=arguments,
+        user_id=user_id,
         dangerously_skip_version_check=True,
     )
     if isinstance(res, dict):
