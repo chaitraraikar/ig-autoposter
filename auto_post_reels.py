@@ -87,11 +87,11 @@ def build_caption(filename: str) -> str:
 
 def move_file_to_published(file_id: str, published_folder_id: str):
     run_tool(
-        "GOOGLEDRIVE_UPDATE_FILE",
+        "GOOGLEDRIVE_MOVE_FILE",
         {
-            "fileId": file_id,
-            "addParents": published_folder_id,
-            "removeParents": SOURCE_FOLDER_ID,
+            "file_id": file_id,
+            "add_parents": published_folder_id,
+            "remove_parents": SOURCE_FOLDER_ID,
         },
     )
 
