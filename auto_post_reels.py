@@ -14,6 +14,23 @@ PUBLISHED_FOLDER_NAME = "Published"
 composio = Composio(api_key=COMPOSIO_API_KEY)
 
 
+def print_active_connected_accounts():
+    """Temporary debug check to print exact connected account user IDs in this API key's project."""
+    print("Listing active connected accounts in this Composio project...")
+    try:
+        accounts = composio.connected_accounts.list(statuses=["ACTIVE"])
+        items = getattr(accounts, "items", []) or []
+        if not items:
+            print("NO ACTIVE CONNECTED ACCOUNTS FOUND in this project!")
+        for acc in items:
+            toolkit_slug = getattr(getattr(acc, "toolkit", None), "slug", "unknown")
+            user_id = getattr(acc, "user_id", None)
+            acc_id = getattr(acc, "id", None)
+            print(f"FOUND -> toolkit={toolkit_slug}, user_id={user_id}, id={acc_id}")
+    except Exception as e:
+        print(f"Could not list connected accounts: {e}")
+
+
 def run_tool(slug: str, arguments: dict) -> dict:
     """Routes Google Drive and Instagram calls to their respective Composio User IDs."""
     user_id = DRIVE_USER_ID if slug.startswith("GOOGLEDRIVE_") else IG_USER_ID_COMPOSIO
@@ -92,6 +109,8 @@ def move_file_to_published(file_id: str, published_folder_id: str):
 def post_one_video():
     ist = pytz.timezone("Asia/Kolkata")
     print(f"[{datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S IST')}] Starting job...")
+
+    print_active_connected_accounts()
 
     video = get_next_video()
     if not video:
