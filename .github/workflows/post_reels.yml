@@ -26,6 +26,7 @@ jobs:
       - name: Run Reel poster
         env:
           COMPOSIO_API_KEY: ${{ secrets.COMPOSIO_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DRIVE_USER_ID: ${{ secrets.DRIVE_USER_ID }}
           IG_USER_ID_COMPOSIO: ${{ secrets.IG_USER_ID_COMPOSIO }}
           DRIVE_FOLDER_ID: "0AEu19S3lGTQPUk9PVA"
