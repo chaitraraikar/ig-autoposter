@@ -1,14 +1,26 @@
 import os
 from datetime import datetime
 import pytz
-from composio import ComposioToolSet, Action
+from composio import Composio
 
 COMPOSIO_API_KEY = os.environ["COMPOSIO_API_KEY"]
 SOURCE_FOLDER_ID = os.getenv("DRIVE_FOLDER_ID", "0AEu19S3lGTQPUk9PVA")
 IG_USER_ID = os.getenv("IG_USER_ID", "29455266274094650")
 PUBLISHED_FOLDER_NAME = "Published"
 
-toolset = ComposioToolSet(api_key=COMPOSIO_API_KEY)
+# Initialize the current Composio client
+composio = Composio(api_key=COMPOSIO_API_KEY)
+
+
+def run_tool(slug: str, arguments: dict) -> dict:
+    """Helper to execute a Composio tool using the current SDK."""
+    res = composio.tools.execute(
+        slug=slug,
+        arguments=arguments,
+    )
+    if isinstance(res, dict):
+        return res
+    return getattr(res, "model_dump", lambda: res.__dict__)()
 
 
 def get_or_create_published_folder() -> str:
@@ -18,17 +30,17 @@ def get_or_create_published_folder() -> str:
         f"and '{SOURCE_FOLDER_ID}' in parents "
         f"and trashed = false"
     )
-    res = toolset.execute_action(
-        action=Action.GOOGLEDRIVE_FIND_FILE,
-        params={"q": query, "fields": "files(id,name)"},
+    res = run_tool(
+        "GOOGLEDRIVE_FIND_FILE",
+        {"q": query, "fields": "files(id,name)"},
     )
     files = res.get("data", {}).get("files", [])
     if files:
         return files[0]["id"]
 
-    create_res = toolset.execute_action(
-        action=Action.GOOGLEDRIVE_CREATE_FOLDER,
-        params={"name": PUBLISHED_FOLDER_NAME, "parent_id": SOURCE_FOLDER_ID},
+    create_res = run_tool(
+        "GOOGLEDRIVE_CREATE_FOLDER",
+        {"name": PUBLISHED_FOLDER_NAME, "parent_id": SOURCE_FOLDER_ID},
     )
     return create_res["data"]["id"]
 
@@ -39,9 +51,9 @@ def get_next_video() -> dict | None:
         f"and mimeType contains 'video/' "
         f"and trashed = false"
     )
-    res = toolset.execute_action(
-        action=Action.GOOGLEDRIVE_FIND_FILE,
-        params={
+    res = run_tool(
+        "GOOGLEDRIVE_FIND_FILE",
+        {
             "q": query,
             "orderBy": "createdTime",
             "pageSize": 1,
@@ -62,9 +74,9 @@ def build_caption(filename: str) -> str:
 
 
 def move_file_to_published(file_id: str, published_folder_id: str):
-    toolset.execute_action(
-        action=Action.GOOGLEDRIVE_UPDATE_FILE,
-        params={
+    run_tool(
+        "GOOGLEDRIVE_UPDATE_FILE",
+        {
             "fileId": file_id,
             "addParents": published_folder_id,
             "removeParents": SOURCE_FOLDER_ID,
@@ -84,9 +96,9 @@ def post_one_video():
     file_id, file_name = video["id"], video["name"]
     print(f"Selected: {file_name} ({file_id})")
 
-    dl_res = toolset.execute_action(
-        action=Action.GOOGLEDRIVE_DOWNLOAD_FILE,
-        params={"fileId": file_id},
+    dl_res = run_tool(
+        "GOOGLEDRIVE_DOWNLOAD_FILE",
+        {"fileId": file_id},
     )
     dl_content = dl_res.get("data", {}).get("downloaded_file_content", {})
     s3_url = dl_content.get("s3url")
@@ -110,17 +122,17 @@ def post_one_video():
             "s3key": s3_key,
         }
 
-    container_res = toolset.execute_action(
-        action=Action.INSTAGRAM_POST_IG_USER_MEDIA,
-        params=container_params,
+    container_res = run_tool(
+        "INSTAGRAM_POST_IG_USER_MEDIA",
+        container_params,
     )
     creation_id = container_res.get("data", {}).get("id")
     if not creation_id:
         raise RuntimeError(f"Container creation failed: {container_res}")
 
-    publish_res = toolset.execute_action(
-        action=Action.INSTAGRAM_POST_IG_USER_MEDIA_PUBLISH,
-        params={
+    publish_res = run_tool(
+        "INSTAGRAM_POST_IG_USER_MEDIA_PUBLISH",
+        {
             "ig_user_id": IG_USER_ID,
             "creation_id": creation_id,
             "max_wait_seconds": 120,
