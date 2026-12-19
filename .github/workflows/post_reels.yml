@@ -21,7 +21,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install composio-core pytz
+        run: pip install composio pytz
 
       - name: Run Reel poster
         env:
