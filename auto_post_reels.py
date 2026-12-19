@@ -17,6 +17,7 @@ def run_tool(slug: str, arguments: dict) -> dict:
     res = composio.tools.execute(
         slug=slug,
         arguments=arguments,
+        dangerously_skip_version_check=True,
     )
     if isinstance(res, dict):
         return res
