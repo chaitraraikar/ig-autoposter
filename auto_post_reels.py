@@ -1,9 +1,12 @@
+import json
 import os
+import urllib.request
 from datetime import datetime
 import pytz
 from composio import Composio
 
 COMPOSIO_API_KEY = os.environ["COMPOSIO_API_KEY"]
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 SOURCE_FOLDER_ID = os.getenv("DRIVE_FOLDER_ID", "0AEu19S3lGTQPUk9PVA")
 IG_USER_ID = os.getenv("IG_USER_ID", "29455266274094650")
 
@@ -78,11 +81,55 @@ def get_next_video() -> dict | None:
 
 def build_caption(filename: str) -> str:
     clean_title = os.path.splitext(filename)[0].replace("_", " ").replace("-", " ").strip()
-    return (
+    fallback_caption = (
         f"{clean_title} ✨\n\n"
         f"Follow @artiah_c for more stories and art!\n\n"
         f"#ArtiahC #IndianArt #Storytelling #ReelsIndia #Heritage"
     )
+
+    if not GEMINI_API_KEY:
+        print("GEMINI_API_KEY not set; using default caption template.")
+        return fallback_caption
+
+    prompt = (
+        f"Write a short, engaging Instagram Reel caption for the video titled '{clean_title}' "
+        f"for the account @artiah_c (Indian art, heritage, and storytelling). "
+        f"Include a catchy opening hook (1 line), a brief intriguing description (1-2 lines), "
+        f"a natural call-to-action mentioning @artiah_c, and 8-12 relevant hashtags on the last line. "
+        f"Return only the ready-to-post caption text with no quotes or markdown."
+    )
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    )
+    payload = json.dumps(
+        {"contents": [{"parts": [{"text": prompt}]}]}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = (
+            data.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+            .strip()
+        )
+        if text:
+            print("Generated caption using Gemini API.")
+            return text
+    except Exception as e:
+        print(f"Gemini caption generation failed ({e}); using fallback caption.")
+
+    return fallback_caption
 
 
 def move_file_to_published(file_id: str, published_folder_id: str):
@@ -119,10 +166,11 @@ def post_one_video():
     if not s3_url and not s3_key:
         raise RuntimeError(f"Download failed for {file_name}: {dl_res}")
 
+    caption = build_caption(file_name)
     container_params = {
         "ig_user_id": IG_USER_ID,
         "media_type": "REELS",
-        "caption": build_caption(file_name),
+        "caption": caption,
         "share_to_feed": True,
     }
     if s3_url:
