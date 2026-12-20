@@ -1,12 +1,7 @@
 name: Auto Post Reels to Instagram
 
 on:
-  schedule:
-    - cron: "30 1 * * *"   # 07:00 AM IST
-    - cron: "30 6 * * *"   # 12:00 PM IST
-    - cron: "30 10 * * *"  # 04:00 PM IST
-    - cron: "30 14 * * *"  # 08:00 PM IST
-  workflow_dispatch:       # Allows manual test runs
+  workflow_dispatch:       # Triggered by Google Apps Script or manual runs
 
 jobs:
   post-reel:
