@@ -127,46 +127,50 @@ def build_metadata(filename: str) -> dict:
         f"Return only valid JSON."
     )
 
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-    )
     payload = json.dumps(
         {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseMimeType": "application/json"},
         }
     ).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
 
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        text = (
-            data.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [{}])[0]
-            .get("text", "")
-            .strip()
+    last_error = None
+    for model_name in ("gemini-3.8-flash", "gemini-2.0-flash"):
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={GEMINI_API_KEY}"
         )
-        parsed = json.loads(text)
-        if parsed.get("ig_caption") and parsed.get("yt_title"):
-            yt_title = parsed["yt_title"].strip()
-            if "#shorts" not in yt_title.lower():
-                yt_title = f"{yt_title[:85]} #Shorts"
-            parsed["yt_title"] = yt_title[:100]
-            parsed["yt_description"] = parsed.get("yt_description") or fallback["yt_description"]
-            parsed["yt_tags"] = parsed.get("yt_tags") or fallback["yt_tags"]
-            print("Generated Instagram and YouTube metadata using Gemini API.")
-            return parsed
-    except Exception as e:
-        print(f"Gemini metadata generation failed ({e}); using fallback template.")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+                .strip()
+            )
+            parsed = json.loads(text)
+            if parsed.get("ig_caption") and parsed.get("yt_title"):
+                yt_title = parsed["yt_title"].strip()
+                if "#shorts" not in yt_title.lower():
+                    yt_title = f"{yt_title[:85]} #Shorts"
+                parsed["yt_title"] = yt_title[:100]
+                parsed["yt_description"] = parsed.get("yt_description") or fallback["yt_description"]
+                parsed["yt_tags"] = parsed.get("yt_tags") or fallback["yt_tags"]
+                print(f"Generated Instagram and YouTube metadata using Gemini API ({model_name}).")
+                return parsed
+        except Exception as e:
+            last_error = e
+            print(f"Gemini model {model_name} failed ({e}); trying next fallback if available.")
 
+    print(f"Gemini metadata generation failed ({last_error}); using fallback template.")
     return fallback
 
 
@@ -291,7 +295,11 @@ def post_one_video():
         )
         print(f"YouTube raw response: {json.dumps(yt_res, default=str)[:1500]}")
         yt_data = yt_res.get("data", {}) if isinstance(yt_res, dict) else {}
-        yt_video_id = yt_data.get("id") or (yt_data.get("video", {}) or {}).get("id")
+        yt_video_id = (
+            (yt_data.get("response_data", {}) or {}).get("id")
+            or yt_data.get("id")
+            or (yt_data.get("video", {}) or {}).get("id")
+        )
         if not yt_res.get("successful", False) or not yt_video_id:
             raise RuntimeError(f"YouTube upload did not return a valid video ID: {yt_res}")
 
