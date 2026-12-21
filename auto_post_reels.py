@@ -1,6 +1,5 @@
 import json
 import os
-import tempfile
 import urllib.request
 from datetime import datetime
 from urllib.parse import urlparse
@@ -185,25 +184,19 @@ def move_file_to_published(file_id: str, published_folder_id: str):
     )
 
 
-def resolve_youtube_video_arg(file_name: str, mime_type: str, s3_url: str | None, s3_key: str | None) -> tuple[dict | str, str | None]:
-    """Returns (videoFilePath_arg, temp_path_to_cleanup) for YOUTUBE_UPLOAD_VIDEO."""
+def resolve_cloud_s3key(s3_url: str | None, s3_key: str | None) -> str:
+    """Returns a cloud s3key without writing anything to disk."""
     if s3_key:
         print(f"Using s3key from Drive download: {s3_key}")
-        return {"name": file_name, "mimetype": mime_type, "s3key": s3_key}, None
+        return s3_key
 
     if s3_url:
         parsed_path = urlparse(s3_url).path.lstrip("/")
         if parsed_path:
             print(f"Derived s3key from s3url path: {parsed_path}")
-            return {"name": file_name, "mimetype": mime_type, "s3key": parsed_path}, None
+            return parsed_path
 
-        # Fallback: download locally to a temporary file
-        tmp_path = os.path.join(tempfile.gettempdir(), file_name)
-        print(f"Downloading video from s3url to {tmp_path} for YouTube upload...")
-        urllib.request.urlretrieve(s3_url, tmp_path)
-        return tmp_path, tmp_path
-
-    raise RuntimeError("Neither s3key nor s3url available for YouTube upload.")
+    raise RuntimeError("No cloud s3key available from Google Drive download response.")
 
 
 def post_one_video():
@@ -278,19 +271,22 @@ def post_one_video():
     except Exception as e:
         print(f"Instagram upload failed: {e}")
 
-    # 2. Publish to YouTube Shorts (@indianartwrq)
-    tmp_file = None
+    # 2. Publish to YouTube Shorts (@indianartwrq) — cloud-to-cloud multipart upload
     try:
-        video_arg, tmp_file = resolve_youtube_video_arg(file_name, mime_type, s3_url, s3_key)
+        resolved_key = resolve_cloud_s3key(s3_url, s3_key)
         yt_res = run_tool(
-            "YOUTUBE_UPLOAD_VIDEO",
+            "YOUTUBE_MULTIPART_UPLOAD_VIDEO",
             {
                 "title": meta["yt_title"],
                 "description": meta["yt_description"],
                 "tags": meta["yt_tags"],
                 "categoryId": "24",
                 "privacyStatus": "public",
-                "videoFilePath": video_arg,
+                "videoFile": {
+                    "name": file_name,
+                    "mimetype": mime_type,
+                    "s3key": resolved_key,
+                },
             },
         )
         print(f"YouTube raw response: {json.dumps(yt_res, default=str)[:1500]}")
@@ -307,9 +303,6 @@ def post_one_video():
         yt_ok = True
     except Exception as e:
         print(f"YouTube upload failed: {e}")
-    finally:
-        if tmp_file and os.path.exists(tmp_file):
-            os.remove(tmp_file)
 
     if ig_ok or yt_ok:
         published_folder_id = get_or_create_published_folder()
