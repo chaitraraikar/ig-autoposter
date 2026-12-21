@@ -1,7 +1,9 @@
 import json
 import os
+import tempfile
 import urllib.request
 from datetime import datetime
+from urllib.parse import urlparse
 import pytz
 from composio import Composio
 
@@ -179,6 +181,27 @@ def move_file_to_published(file_id: str, published_folder_id: str):
     )
 
 
+def resolve_youtube_video_arg(file_name: str, mime_type: str, s3_url: str | None, s3_key: str | None) -> tuple[dict | str, str | None]:
+    """Returns (videoFilePath_arg, temp_path_to_cleanup) for YOUTUBE_UPLOAD_VIDEO."""
+    if s3_key:
+        print(f"Using s3key from Drive download: {s3_key}")
+        return {"name": file_name, "mimetype": mime_type, "s3key": s3_key}, None
+
+    if s3_url:
+        parsed_path = urlparse(s3_url).path.lstrip("/")
+        if parsed_path:
+            print(f"Derived s3key from s3url path: {parsed_path}")
+            return {"name": file_name, "mimetype": mime_type, "s3key": parsed_path}, None
+
+        # Fallback: download locally to a temporary file
+        tmp_path = os.path.join(tempfile.gettempdir(), file_name)
+        print(f"Downloading video from s3url to {tmp_path} for YouTube upload...")
+        urllib.request.urlretrieve(s3_url, tmp_path)
+        return tmp_path, tmp_path
+
+    raise RuntimeError("Neither s3key nor s3url available for YouTube upload.")
+
+
 def post_one_video():
     ist = pytz.timezone("Asia/Kolkata")
     print(f"[{datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S IST')}] Starting job...")
@@ -197,6 +220,7 @@ def post_one_video():
         {"fileId": file_id},
     )
     dl_content = dl_res.get("data", {}).get("downloaded_file_content", {})
+    print(f"Drive download keys: {list(dl_content.keys())}")
     s3_url = dl_content.get("s3url")
     s3_key = dl_content.get("s3key")
 
@@ -251,10 +275,9 @@ def post_one_video():
         print(f"Instagram upload failed: {e}")
 
     # 2. Publish to YouTube Shorts (@indianartwrq)
+    tmp_file = None
     try:
-        if not s3_key:
-            raise RuntimeError("Missing s3key required for YouTube upload.")
-
+        video_arg, tmp_file = resolve_youtube_video_arg(file_name, mime_type, s3_url, s3_key)
         yt_res = run_tool(
             "YOUTUBE_UPLOAD_VIDEO",
             {
@@ -263,22 +286,22 @@ def post_one_video():
                 "tags": meta["yt_tags"],
                 "categoryId": "24",
                 "privacyStatus": "public",
-                "videoFilePath": {
-                    "name": file_name,
-                    "mimetype": mime_type,
-                    "s3key": s3_key,
-                },
+                "videoFilePath": video_arg,
             },
         )
-        yt_data = yt_res.get("data", {})
-        yt_video_id = yt_data.get("id") or yt_data.get("video", {}).get("id")
-        if not yt_res.get("successful", True) and not yt_video_id:
-            raise RuntimeError(f"YouTube upload response error: {yt_res}")
+        print(f"YouTube raw response: {json.dumps(yt_res, default=str)[:1500]}")
+        yt_data = yt_res.get("data", {}) if isinstance(yt_res, dict) else {}
+        yt_video_id = yt_data.get("id") or (yt_data.get("video", {}) or {}).get("id")
+        if not yt_res.get("successful", False) or not yt_video_id:
+            raise RuntimeError(f"YouTube upload did not return a valid video ID: {yt_res}")
 
-        print(f"Published YouTube Short! Video ID: {yt_video_id or yt_res}")
+        print(f"Published YouTube Short! Video ID: {yt_video_id}")
         yt_ok = True
     except Exception as e:
         print(f"YouTube upload failed: {e}")
+    finally:
+        if tmp_file and os.path.exists(tmp_file):
+            os.remove(tmp_file)
 
     if ig_ok or yt_ok:
         published_folder_id = get_or_create_published_folder()
