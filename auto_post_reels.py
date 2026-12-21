@@ -13,6 +13,7 @@ IG_USER_ID = os.getenv("IG_USER_ID", "29455266274094650")
 COMPOSIO_USER_ID = "pg-test-d665fafa-830d-43fe-a613-35a6d65989c0"
 DRIVE_CONNECTED_ACCOUNT_ID = "ca_1MOnQOO1itBC"
 IG_CONNECTED_ACCOUNT_ID = "ca_dZSI29d1CgqX"
+YT_CONNECTED_ACCOUNT_ID = "ca_SuaVDi5Q5QhP"
 PUBLISHED_FOLDER_NAME = "Published"
 
 # Initialize the current Composio client
@@ -20,12 +21,14 @@ composio = Composio(api_key=COMPOSIO_API_KEY)
 
 
 def run_tool(slug: str, arguments: dict) -> dict:
-    """Routes Google Drive and Instagram calls to their respective connected accounts."""
-    connected_account_id = (
-        DRIVE_CONNECTED_ACCOUNT_ID
-        if slug.startswith("GOOGLEDRIVE_")
-        else IG_CONNECTED_ACCOUNT_ID
-    )
+    """Routes Google Drive, Instagram, and YouTube calls to their respective connected accounts."""
+    if slug.startswith("GOOGLEDRIVE_"):
+        connected_account_id = DRIVE_CONNECTED_ACCOUNT_ID
+    elif slug.startswith("YOUTUBE_"):
+        connected_account_id = YT_CONNECTED_ACCOUNT_ID
+    else:
+        connected_account_id = IG_CONNECTED_ACCOUNT_ID
+
     res = composio.tools.execute(
         slug=slug,
         arguments=arguments,
@@ -79,24 +82,47 @@ def get_next_video() -> dict | None:
     return files[0] if files else None
 
 
-def build_caption(filename: str) -> str:
+def build_metadata(filename: str) -> dict:
+    """Generates both Instagram Reels and YouTube Shorts metadata in one Gemini call."""
     clean_title = os.path.splitext(filename)[0].replace("_", " ").replace("-", " ").strip()
-    fallback_caption = (
-        f"{clean_title} ✨\n\n"
-        f"Follow @artiah_c for more stories and art!\n\n"
-        f"#ArtiahC #IndianArt #Storytelling #ReelsIndia #Heritage"
-    )
+    fallback = {
+        "ig_caption": (
+            f"{clean_title} ✨\n\n"
+            f"Follow @artiah_c for more stories and art!\n\n"
+            f"#ArtiahC #IndianArt #Storytelling #ReelsIndia #Heritage"
+        ),
+        "yt_title": f"{clean_title[:58]} #Shorts",
+        "yt_description": (
+            f"{clean_title} ✨\n\n"
+            f"Subscribe to @indianartwrq for more Indian art, culture, and stories!\n\n"
+            f"#Shorts #IndianArt #Storytelling #Heritage"
+        ),
+        "yt_tags": [
+            "Indian Art",
+            "Indian Heritage",
+            "Storytelling",
+            "Shorts",
+            "Culture",
+            "Art",
+            clean_title,
+        ],
+    }
 
     if not GEMINI_API_KEY:
-        print("GEMINI_API_KEY not set; using default caption template.")
-        return fallback_caption
+        print("GEMINI_API_KEY not set; using default metadata template.")
+        return fallback
 
     prompt = (
-        f"Write a short, engaging Instagram Reel caption for the video titled '{clean_title}' "
-        f"for the account @artiah_c (Indian art, heritage, and storytelling). "
-        f"Include a catchy opening hook (1 line), a brief intriguing description (1-2 lines), "
-        f"a natural call-to-action mentioning @artiah_c, and 8-12 relevant hashtags on the last line. "
-        f"Return only the ready-to-post caption text with no quotes or markdown."
+        f"Generate social media metadata for a short vertical video titled '{clean_title}' "
+        f"about Indian art, heritage, and storytelling. "
+        f"Return a JSON object with exactly these keys:\n"
+        f'- "ig_caption": Engaging Instagram Reel caption for @artiah_c (1-line hook, 1-2 line description, '
+        f"CTA mentioning @artiah_c, and 8-12 relevant hashtags on the last line).\n"
+        f'- "yt_title": Searchable, curiosity-driven YouTube Shorts title under 65 characters ending with #Shorts.\n'
+        f'- "yt_description": YouTube Shorts description (2-line hook, brief context, subscribe CTA for @indianartwrq, '
+        f"and 3-5 relevant hashtags at the end).\n"
+        f'- "yt_tags": Array of 8-12 relevant keyword tag strings (no # symbol).\n'
+        f"Return only valid JSON."
     )
 
     url = (
@@ -104,7 +130,10 @@ def build_caption(filename: str) -> str:
         f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
     )
     payload = json.dumps(
-        {"contents": [{"parts": [{"text": prompt}]}]}
+        {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        }
     ).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -123,13 +152,20 @@ def build_caption(filename: str) -> str:
             .get("text", "")
             .strip()
         )
-        if text:
-            print("Generated caption using Gemini API.")
-            return text
+        parsed = json.loads(text)
+        if parsed.get("ig_caption") and parsed.get("yt_title"):
+            yt_title = parsed["yt_title"].strip()
+            if "#shorts" not in yt_title.lower():
+                yt_title = f"{yt_title[:85]} #Shorts"
+            parsed["yt_title"] = yt_title[:100]
+            parsed["yt_description"] = parsed.get("yt_description") or fallback["yt_description"]
+            parsed["yt_tags"] = parsed.get("yt_tags") or fallback["yt_tags"]
+            print("Generated Instagram and YouTube metadata using Gemini API.")
+            return parsed
     except Exception as e:
-        print(f"Gemini caption generation failed ({e}); using fallback caption.")
+        print(f"Gemini metadata generation failed ({e}); using fallback template.")
 
-    return fallback_caption
+    return fallback
 
 
 def move_file_to_published(file_id: str, published_folder_id: str):
@@ -153,6 +189,7 @@ def post_one_video():
         return
 
     file_id, file_name = video["id"], video["name"]
+    mime_type = video.get("mimeType", "video/mp4")
     print(f"Selected: {file_name} ({file_id})")
 
     dl_res = run_tool(
@@ -166,48 +203,89 @@ def post_one_video():
     if not s3_url and not s3_key:
         raise RuntimeError(f"Download failed for {file_name}: {dl_res}")
 
-    caption = build_caption(file_name)
-    container_params = {
-        "ig_user_id": IG_USER_ID,
-        "media_type": "REELS",
-        "caption": caption,
-        "share_to_feed": True,
-    }
-    if s3_url:
-        container_params["video_url"] = s3_url
-    else:
-        container_params["video_file"] = {
-            "name": file_name,
-            "mimetype": video.get("mimeType", "video/mp4"),
-            "s3key": s3_key,
-        }
+    meta = build_metadata(file_name)
+    ig_ok = False
+    yt_ok = False
 
-    container_res = run_tool(
-        "INSTAGRAM_POST_IG_USER_MEDIA",
-        container_params,
-    )
-    creation_id = container_res.get("data", {}).get("id")
-    if not creation_id:
-        raise RuntimeError(f"Container creation failed: {container_res}")
-
-    publish_res = run_tool(
-        "INSTAGRAM_POST_IG_USER_MEDIA_PUBLISH",
-        {
+    # 1. Publish to Instagram Reels (@artiah_c)
+    try:
+        container_params = {
             "ig_user_id": IG_USER_ID,
-            "creation_id": creation_id,
-            "max_wait_seconds": 120,
-            "poll_interval_seconds": 5,
-        },
-    )
-    published_id = publish_res.get("data", {}).get("id")
-    if not published_id:
-        raise RuntimeError(f"Publish failed: {publish_res}")
+            "media_type": "REELS",
+            "caption": meta["ig_caption"],
+            "share_to_feed": True,
+        }
+        if s3_url:
+            container_params["video_url"] = s3_url
+        else:
+            container_params["video_file"] = {
+                "name": file_name,
+                "mimetype": mime_type,
+                "s3key": s3_key,
+            }
 
-    print(f"Published Reel! Media ID: {published_id}")
+        container_res = run_tool(
+            "INSTAGRAM_POST_IG_USER_MEDIA",
+            container_params,
+        )
+        creation_id = container_res.get("data", {}).get("id")
+        if not creation_id:
+            raise RuntimeError(f"Container creation failed: {container_res}")
 
-    published_folder_id = get_or_create_published_folder()
-    move_file_to_published(file_id, published_folder_id)
-    print(f"Moved {file_name} to '{PUBLISHED_FOLDER_NAME}'.")
+        publish_res = run_tool(
+            "INSTAGRAM_POST_IG_USER_MEDIA_PUBLISH",
+            {
+                "ig_user_id": IG_USER_ID,
+                "creation_id": creation_id,
+                "max_wait_seconds": 120,
+                "poll_interval_seconds": 5,
+            },
+        )
+        published_id = publish_res.get("data", {}).get("id")
+        if not published_id:
+            raise RuntimeError(f"Publish failed: {publish_res}")
+
+        print(f"Published Instagram Reel! Media ID: {published_id}")
+        ig_ok = True
+    except Exception as e:
+        print(f"Instagram upload failed: {e}")
+
+    # 2. Publish to YouTube Shorts (@indianartwrq)
+    try:
+        if not s3_key:
+            raise RuntimeError("Missing s3key required for YouTube upload.")
+
+        yt_res = run_tool(
+            "YOUTUBE_UPLOAD_VIDEO",
+            {
+                "title": meta["yt_title"],
+                "description": meta["yt_description"],
+                "tags": meta["yt_tags"],
+                "categoryId": "24",
+                "privacyStatus": "public",
+                "videoFilePath": {
+                    "name": file_name,
+                    "mimetype": mime_type,
+                    "s3key": s3_key,
+                },
+            },
+        )
+        yt_data = yt_res.get("data", {})
+        yt_video_id = yt_data.get("id") or yt_data.get("video", {}).get("id")
+        if not yt_res.get("successful", True) and not yt_video_id:
+            raise RuntimeError(f"YouTube upload response error: {yt_res}")
+
+        print(f"Published YouTube Short! Video ID: {yt_video_id or yt_res}")
+        yt_ok = True
+    except Exception as e:
+        print(f"YouTube upload failed: {e}")
+
+    if ig_ok or yt_ok:
+        published_folder_id = get_or_create_published_folder()
+        move_file_to_published(file_id, published_folder_id)
+        print(f"Moved {file_name} to '{PUBLISHED_FOLDER_NAME}' (IG={ig_ok}, YT={yt_ok}).")
+    else:
+        raise RuntimeError(f"Both Instagram and YouTube uploads failed for {file_name}.")
 
 
 if __name__ == "__main__":
