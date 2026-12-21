@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import tempfile
 import urllib.request
 from datetime import datetime
 from urllib.parse import urlparse
@@ -199,6 +201,86 @@ def resolve_cloud_s3key(s3_url: str | None, s3_key: str | None) -> str:
     raise RuntimeError("No cloud s3key available from Google Drive download response.")
 
 
+def prepare_youtube_short_file(s3_url: str, file_name: str) -> tuple[str, list[str]]:
+    """
+    Downloads the video to the temporary GitHub Actions runner and converts it
+    to a true 1080x1920 (9:16) vertical MP4 using ffmpeg ONLY for YouTube Shorts
+    if it is not already vertical. Returns (final_video_path, files_to_cleanup).
+    """
+    tmp_dir = tempfile.gettempdir()
+    in_path = os.path.join(tmp_dir, f"yt_in_{file_name}")
+    out_path = os.path.join(tmp_dir, f"yt_short_{os.path.splitext(file_name)[0]}.mp4")
+    cleanup = [in_path]
+
+    urllib.request.urlretrieve(s3_url, in_path)
+    in_size = os.path.getsize(in_path)
+    print(f"Downloaded video for YouTube check ({in_size / (1024 * 1024):.2f} MB).")
+
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "json",
+            in_path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    streams = json.loads(probe.stdout).get("streams", [])
+    width = streams[0].get("width", 0) if streams else 0
+    height = streams[0].get("height", 0) if streams else 0
+    print(f"Source video dimensions: {width}x{height}")
+
+    if height > width and width > 0:
+        print("Video is already vertical (9:16 compatible); skipping ffmpeg conversion.")
+        return in_path, cleanup
+
+    print("Converting video to 1080x1920 vertical (9:16) with blurred background for YouTube Shorts...")
+    filter_complex = (
+        "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
+        "crop=1080:1920,boxblur=20:5[bg];"
+        "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
+    )
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            in_path,
+            "-filter_complex",
+            filter_complex,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            out_path,
+        ],
+        check=True,
+    )
+    cleanup.append(out_path)
+    out_size = os.path.getsize(out_path)
+    print(f"Converted YouTube Short ready: {out_path} ({out_size / (1024 * 1024):.2f} MB).")
+    return out_path, cleanup
+
+
 def post_one_video():
     ist = pytz.timezone("Asia/Kolkata")
     print(f"[{datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S IST')}] Starting job...")
@@ -228,7 +310,7 @@ def post_one_video():
     ig_ok = False
     yt_ok = False
 
-    # 1. Publish to Instagram Reels (@artiah_c)
+    # 1. Publish to Instagram Reels (@artiah_c) — untouched cloud-to-cloud
     try:
         container_params = {
             "ig_user_id": IG_USER_ID,
@@ -271,9 +353,19 @@ def post_one_video():
     except Exception as e:
         print(f"Instagram upload failed: {e}")
 
-    # 2. Publish to YouTube Shorts (@indianartwrq) — cloud-to-cloud multipart upload
+    # 2. Publish to YouTube Shorts (@indianartwrq) — auto-converted to 9:16 if needed
+    cleanup_files: list[str] = []
     try:
-        resolved_key = resolve_cloud_s3key(s3_url, s3_key)
+        if s3_url:
+            yt_video_arg, cleanup_files = prepare_youtube_short_file(s3_url, file_name)
+        else:
+            resolved_key = resolve_cloud_s3key(s3_url, s3_key)
+            yt_video_arg = {
+                "name": file_name,
+                "mimetype": mime_type,
+                "s3key": resolved_key,
+            }
+
         yt_res = run_tool(
             "YOUTUBE_MULTIPART_UPLOAD_VIDEO",
             {
@@ -282,11 +374,7 @@ def post_one_video():
                 "tags": meta["yt_tags"],
                 "categoryId": "24",
                 "privacyStatus": "public",
-                "videoFile": {
-                    "name": file_name,
-                    "mimetype": mime_type,
-                    "s3key": resolved_key,
-                },
+                "videoFile": yt_video_arg,
             },
         )
         print(f"YouTube raw response: {json.dumps(yt_res, default=str)[:1500]}")
@@ -303,6 +391,10 @@ def post_one_video():
         yt_ok = True
     except Exception as e:
         print(f"YouTube upload failed: {e}")
+    finally:
+        for path in cleanup_files:
+            if os.path.exists(path):
+                os.remove(path)
 
     if ig_ok or yt_ok:
         published_folder_id = get_or_create_published_folder()
