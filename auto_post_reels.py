@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -219,21 +220,25 @@ def build_video_file_payload(local_path: str, file_name: str, mime_type: str = "
     try:
         from composio.core.models._files import FileUploadable
 
-        return FileUploadable.from_path(local_path)
+        return FileUploadable.from_path(
+            file=local_path,
+            tool="YOUTUBE_MULTIPART_UPLOAD_VIDEO",
+            toolkit="youtube",
+        )
     except Exception as e:
         print(f"FileUploadable.from_path unavailable ({e}); trying Composio client file upload...")
 
-    try:
-        from composio_client import Composio as ComposioClient  # noqa: F401
-    except Exception:
-        pass
-
-    # Fallback: upload via Composio's presigned file API if available on client
+    # Fallback: upload via Composio's presigned file API with required md5 checksum
     client = getattr(composio, "client", None)
     if client is not None and hasattr(client, "files"):
+        with open(local_path, "rb") as f:
+            data = f.read()
+        md5_hex = hashlib.md5(data).hexdigest()
+
         upload_res = client.files.create_presigned_url(
             filename=os.path.basename(local_path),
             mimetype=mime_type,
+            md5=md5_hex,
             tool_slug="YOUTUBE_MULTIPART_UPLOAD_VIDEO",
             toolkit_slug="youtube",
         )
@@ -244,8 +249,6 @@ def build_video_file_payload(local_path: str, file_name: str, mime_type: str = "
             upload_res.get("key") if isinstance(upload_res, dict) else None
         )
         if presigned_url and key:
-            with open(local_path, "rb") as f:
-                data = f.read()
             req = urllib.request.Request(
                 presigned_url,
                 data=data,
