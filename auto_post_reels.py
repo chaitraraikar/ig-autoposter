@@ -2,6 +2,8 @@ import json
 import os
 import subprocess
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from urllib.parse import urlparse
@@ -141,35 +143,46 @@ def build_metadata(filename: str) -> dict:
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model_name}:generateContent?key={GEMINI_API_KEY}"
         )
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            text = (
-                data.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-                .strip()
+        max_attempts = 2 if model_name == "gemini-3.8-flash" else 1
+        for attempt in range(1, max_attempts + 1):
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
             )
-            parsed = json.loads(text)
-            if parsed.get("ig_caption") and parsed.get("yt_title"):
-                yt_title = parsed["yt_title"].strip()
-                if "#shorts" not in yt_title.lower():
-                    yt_title = f"{yt_title[:85]} #Shorts"
-                parsed["yt_title"] = yt_title[:100]
-                parsed["yt_description"] = parsed.get("yt_description") or fallback["yt_description"]
-                parsed["yt_tags"] = parsed.get("yt_tags") or fallback["yt_tags"]
-                print(f"Generated Instagram and YouTube metadata using Gemini API ({model_name}).")
-                return parsed
-        except Exception as e:
-            last_error = e
-            print(f"Gemini model {model_name} failed ({e}); trying next fallback if available.")
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                text = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                    .strip()
+                )
+                parsed = json.loads(text)
+                if parsed.get("ig_caption") and parsed.get("yt_title"):
+                    yt_title = parsed["yt_title"].strip()
+                    if "#shorts" not in yt_title.lower():
+                        yt_title = f"{yt_title[:85]} #Shorts"
+                    parsed["yt_title"] = yt_title[:100]
+                    parsed["yt_description"] = parsed.get("yt_description") or fallback["yt_description"]
+                    parsed["yt_tags"] = parsed.get("yt_tags") or fallback["yt_tags"]
+                    print(f"Generated Instagram and YouTube metadata using Gemini API ({model_name}).")
+                    return parsed
+            except urllib.error.HTTPError as e:
+                last_error = e
+                if e.code == 503 and attempt < max_attempts:
+                    print(f"Gemini model {model_name} returned 503 (attempt {attempt}/{max_attempts}); retrying in 5s...")
+                    time.sleep(5)
+                    continue
+                print(f"Gemini model {model_name} failed ({e}); trying next fallback if available.")
+                break
+            except Exception as e:
+                last_error = e
+                print(f"Gemini model {model_name} failed ({e}); trying next fallback if available.")
+                break
 
     print(f"Gemini metadata generation failed ({last_error}); using fallback template.")
     return fallback
@@ -199,6 +212,58 @@ def resolve_cloud_s3key(s3_url: str | None, s3_key: str | None) -> str:
             return parsed_path
 
     raise RuntimeError("No cloud s3key available from Google Drive download response.")
+
+
+def build_video_file_payload(local_path: str, file_name: str, mime_type: str = "video/mp4"):
+    """Wraps a local MP4 path into a valid FileUploadable or dict accepted by Composio."""
+    try:
+        from composio.core.models._files import FileUploadable
+
+        return FileUploadable.from_path(local_path)
+    except Exception as e:
+        print(f"FileUploadable.from_path unavailable ({e}); trying Composio client file upload...")
+
+    try:
+        from composio_client import Composio as ComposioClient  # noqa: F401
+    except Exception:
+        pass
+
+    # Fallback: upload via Composio's presigned file API if available on client
+    client = getattr(composio, "client", None)
+    if client is not None and hasattr(client, "files"):
+        upload_res = client.files.create_presigned_url(
+            filename=os.path.basename(local_path),
+            mimetype=mime_type,
+            tool_slug="YOUTUBE_MULTIPART_UPLOAD_VIDEO",
+            toolkit_slug="youtube",
+        )
+        presigned_url = getattr(upload_res, "new_presigned_url", None) or (
+            upload_res.get("new_presigned_url") if isinstance(upload_res, dict) else None
+        )
+        key = getattr(upload_res, "key", None) or (
+            upload_res.get("key") if isinstance(upload_res, dict) else None
+        )
+        if presigned_url and key:
+            with open(local_path, "rb") as f:
+                data = f.read()
+            req = urllib.request.Request(
+                presigned_url,
+                data=data,
+                headers={"Content-Type": mime_type},
+                method="PUT",
+            )
+            with urllib.request.urlopen(req, timeout=120):
+                pass
+            print(f"Uploaded converted YouTube Short to Composio storage: {key}")
+            return {
+                "name": file_name,
+                "mimetype": mime_type,
+                "s3key": key,
+            }
+
+    raise RuntimeError(
+        "Unable to construct a FileUploadable or upload converted video to Composio storage."
+    )
 
 
 def prepare_youtube_short_file(s3_url: str, file_name: str) -> tuple[str, list[str]]:
@@ -357,7 +422,12 @@ def post_one_video():
     cleanup_files: list[str] = []
     try:
         if s3_url:
-            yt_video_arg, cleanup_files = prepare_youtube_short_file(s3_url, file_name)
+            yt_local_path, cleanup_files = prepare_youtube_short_file(s3_url, file_name)
+            yt_video_arg = build_video_file_payload(
+                yt_local_path,
+                os.path.basename(yt_local_path),
+                "video/mp4",
+            )
         else:
             resolved_key = resolve_cloud_s3key(s3_url, s3_key)
             yt_video_arg = {
