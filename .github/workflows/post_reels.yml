@@ -19,7 +19,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Install dependencies
-        run: pip install composio pytz
+        run: pip install composio pytz google-api-python-client google-auth
 
       - name: Run Reel poster
         env:
@@ -27,6 +27,9 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DRIVE_USER_ID: ${{ secrets.DRIVE_USER_ID }}
           IG_USER_ID_COMPOSIO: ${{ secrets.IG_USER_ID_COMPOSIO }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           DRIVE_FOLDER_ID: "1mEYFqrq18OvMLZTtiG0K2bdz06WBStBN"
           IG_USER_ID: "29455266274094650"
         run: python auto_post_reels.py
