@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 import subprocess
@@ -7,31 +6,35 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
-from urllib.parse import urlparse
 import pytz
 from composio import Composio
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
 
 COMPOSIO_API_KEY = os.environ["COMPOSIO_API_KEY"]
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 SOURCE_FOLDER_ID = os.getenv("DRIVE_FOLDER_ID", "1mEYFqrq18OvMLZTtiG0K2bdz06WBStBN")
 IG_USER_ID = os.getenv("IG_USER_ID", "29455266274094650")
 
+YT_CLIENT_ID = os.getenv("YT_CLIENT_ID")
+YT_CLIENT_SECRET = os.getenv("YT_CLIENT_SECRET")
+YT_REFRESH_TOKEN = os.getenv("YT_REFRESH_TOKEN")
+
 COMPOSIO_USER_ID = "pg-test-d665fafa-830d-43fe-a613-35a6d65989c0"
 DRIVE_CONNECTED_ACCOUNT_ID = "ca_1MOnQOO1itBC"
 IG_CONNECTED_ACCOUNT_ID = "ca_dZSI29d1CgqX"
-YT_CONNECTED_ACCOUNT_ID = "ca_SuaVDi5Q5QhP"
 PUBLISHED_FOLDER_NAME = "Published"
 
-# Initialize the current Composio client
+# Initialize Composio client for Google Drive and Instagram
 composio = Composio(api_key=COMPOSIO_API_KEY)
 
 
 def run_tool(slug: str, arguments: dict) -> dict:
-    """Routes Google Drive, Instagram, and YouTube calls to their respective connected accounts."""
+    """Routes Google Drive and Instagram calls to their respective connected accounts."""
     if slug.startswith("GOOGLEDRIVE_"):
         connected_account_id = DRIVE_CONNECTED_ACCOUNT_ID
-    elif slug.startswith("YOUTUBE_"):
-        connected_account_id = YT_CONNECTED_ACCOUNT_ID
     else:
         connected_account_id = IG_CONNECTED_ACCOUNT_ID
 
@@ -200,75 +203,6 @@ def move_file_to_published(file_id: str, published_folder_id: str):
     )
 
 
-def resolve_cloud_s3key(s3_url: str | None, s3_key: str | None) -> str:
-    """Returns a cloud s3key without writing anything to disk."""
-    if s3_key:
-        print(f"Using s3key from Drive download: {s3_key}")
-        return s3_key
-
-    if s3_url:
-        parsed_path = urlparse(s3_url).path.lstrip("/")
-        if parsed_path:
-            print(f"Derived s3key from s3url path: {parsed_path}")
-            return parsed_path
-
-    raise RuntimeError("No cloud s3key available from Google Drive download response.")
-
-
-def build_video_file_payload(local_path: str, file_name: str, mime_type: str = "video/mp4"):
-    """Wraps a local MP4 path into a valid FileUploadable or dict accepted by Composio."""
-    try:
-        from composio.core.models._files import FileUploadable
-
-        return FileUploadable.from_path(
-            file=local_path,
-            tool="YOUTUBE_MULTIPART_UPLOAD_VIDEO",
-            toolkit="youtube",
-        )
-    except Exception as e:
-        print(f"FileUploadable.from_path unavailable ({e}); trying Composio client file upload...")
-
-    # Fallback: upload via Composio's presigned file API with required md5 checksum
-    client = getattr(composio, "client", None)
-    if client is not None and hasattr(client, "files"):
-        with open(local_path, "rb") as f:
-            data = f.read()
-        md5_hex = hashlib.md5(data).hexdigest()
-
-        upload_res = client.files.create_presigned_url(
-            filename=os.path.basename(local_path),
-            mimetype=mime_type,
-            md5=md5_hex,
-            tool_slug="YOUTUBE_MULTIPART_UPLOAD_VIDEO",
-            toolkit_slug="youtube",
-        )
-        presigned_url = getattr(upload_res, "new_presigned_url", None) or (
-            upload_res.get("new_presigned_url") if isinstance(upload_res, dict) else None
-        )
-        key = getattr(upload_res, "key", None) or (
-            upload_res.get("key") if isinstance(upload_res, dict) else None
-        )
-        if presigned_url and key:
-            req = urllib.request.Request(
-                presigned_url,
-                data=data,
-                headers={"Content-Type": mime_type},
-                method="PUT",
-            )
-            with urllib.request.urlopen(req, timeout=120):
-                pass
-            print(f"Uploaded converted YouTube Short to Composio storage: {key}")
-            return {
-                "name": file_name,
-                "mimetype": mime_type,
-                "s3key": key,
-            }
-
-    raise RuntimeError(
-        "Unable to construct a FileUploadable or upload converted video to Composio storage."
-    )
-
-
 def prepare_youtube_short_file(s3_url: str, file_name: str) -> tuple[str, list[str]]:
     """
     Downloads the video to the temporary GitHub Actions runner and converts it
@@ -349,6 +283,55 @@ def prepare_youtube_short_file(s3_url: str, file_name: str) -> tuple[str, list[s
     return out_path, cleanup
 
 
+def upload_youtube_short_direct(local_path: str, meta: dict) -> str:
+    """Uploads a local MP4 directly to YouTube via YouTube Data API v3 using OAuth refresh token."""
+    if not (YT_CLIENT_ID and YT_CLIENT_SECRET and YT_REFRESH_TOKEN):
+        raise RuntimeError(
+            "Missing YouTube OAuth secrets (YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN)."
+        )
+
+    creds = Credentials(
+        token=None,
+        refresh_token=YT_REFRESH_TOKEN,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=YT_CLIENT_ID,
+        client_secret=YT_CLIENT_SECRET,
+        scopes=["https://www.googleapis.com/auth/youtube.upload"],
+    )
+    creds.refresh(Request())
+
+    youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+    body = {
+        "snippet": {
+            "title": meta["yt_title"],
+            "description": meta["yt_description"],
+            "tags": meta["yt_tags"],
+            "categoryId": "24",
+        },
+        "status": {
+            "privacyStatus": "public",
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+
+    media = MediaFileUpload(local_path, mimetype="video/mp4", resumable=True)
+    request = youtube.videos().insert(
+        part="snippet,status",
+        body=body,
+        media_body=media,
+    )
+
+    response = None
+    while response is None:
+        _, response = request.next_chunk()
+
+    video_id = response.get("id")
+    if not video_id:
+        raise RuntimeError(f"YouTube API did not return a video ID: {response}")
+    return video_id
+
+
 def post_one_video():
     ist = pytz.timezone("Asia/Kolkata")
     print(f"[{datetime.now(ist).strftime('%Y-%m-%d %H:%M:%S IST')}] Starting job...")
@@ -378,7 +361,7 @@ def post_one_video():
     ig_ok = False
     yt_ok = False
 
-    # 1. Publish to Instagram Reels (@artiah_c) — untouched cloud-to-cloud
+    # 1. Publish to Instagram Reels (@artiah_c) — untouched cloud-to-cloud via Composio
     try:
         container_params = {
             "ig_user_id": IG_USER_ID,
@@ -421,46 +404,16 @@ def post_one_video():
     except Exception as e:
         print(f"Instagram upload failed: {e}")
 
-    # 2. Publish to YouTube Shorts (@indianartwrq) — auto-converted to 9:16 if needed
+    # 2. Publish to YouTube Shorts (@indianartwrq) — direct YouTube Data API v3 upload
     cleanup_files: list[str] = []
     try:
-        if s3_url:
-            yt_local_path, cleanup_files = prepare_youtube_short_file(s3_url, file_name)
-            yt_video_arg = build_video_file_payload(
-                yt_local_path,
-                os.path.basename(yt_local_path),
-                "video/mp4",
-            )
-        else:
-            resolved_key = resolve_cloud_s3key(s3_url, s3_key)
-            yt_video_arg = {
-                "name": file_name,
-                "mimetype": mime_type,
-                "s3key": resolved_key,
-            }
+        if not s3_url:
+            raise RuntimeError("No downloadable s3url available for direct YouTube upload.")
 
-        yt_res = run_tool(
-            "YOUTUBE_MULTIPART_UPLOAD_VIDEO",
-            {
-                "title": meta["yt_title"],
-                "description": meta["yt_description"],
-                "tags": meta["yt_tags"],
-                "categoryId": "24",
-                "privacyStatus": "public",
-                "videoFile": yt_video_arg,
-            },
-        )
-        print(f"YouTube raw response: {json.dumps(yt_res, default=str)[:1500]}")
-        yt_data = yt_res.get("data", {}) if isinstance(yt_res, dict) else {}
-        yt_video_id = (
-            (yt_data.get("response_data", {}) or {}).get("id")
-            or yt_data.get("id")
-            or (yt_data.get("video", {}) or {}).get("id")
-        )
-        if not yt_res.get("successful", False) or not yt_video_id:
-            raise RuntimeError(f"YouTube upload did not return a valid video ID: {yt_res}")
-
+        yt_local_path, cleanup_files = prepare_youtube_short_file(s3_url, file_name)
+        yt_video_id = upload_youtube_short_direct(yt_local_path, meta)
         print(f"Published YouTube Short! Video ID: {yt_video_id}")
+        print(f"YouTube URL: https://www.youtube.com/shorts/{yt_video_id}")
         yt_ok = True
     except Exception as e:
         print(f"YouTube upload failed: {e}")
